@@ -1,4 +1,5 @@
 #pragma once
+#include <TensorOperations/Concept.hpp>
 #include <TensorOperations/DeviceTuple.hpp>
 #include <TensorOperations/TensorHandle.hpp>
 #include <TensorOperations/TileLayout.hpp>
@@ -9,6 +10,10 @@
 #include <type_traits>
 
 #include <Kokkos_Core.hpp>
+
+#if defined(TENSOR_OPS_ENABLE_CUTE)
+#include <cute/tensor.hpp>
+#endif
 
 namespace TensorOperations {
 
@@ -22,6 +27,7 @@ struct GeneralContractionTag {};
 struct SlotTag {};
 struct StagedTag {};
 struct GatherTag {};
+struct SourceTag {};
 
 // Sentinel for "no hook"
 struct NoHook {};
@@ -381,6 +387,97 @@ struct NodeHandle<FunctionalTag, Fn, ModesSeq, ValueType, ExecSpace, Layout,
   }
 };
 
+namespace Impl {
+
+// What the graph needs to know about a source object: element type, rank and
+// extents. `is_graph_source` decides which objects the source factories accept,
+// and every factory asks it rather than a concept, so a backend that reads
+// another kind of source only adds a specialization of both.
+template <typename Src>
+struct graph_source_traits;
+
+template <typename Src>
+struct is_graph_source : std::false_type {};
+
+#if defined(TENSOR_OPS_ENABLE_CUTE)
+template <CuteSource Src>
+struct graph_source_traits<Src> {
+  using export_type = cute_export_t<Src>;
+  using tensor_type =
+      std::remove_cvref_t<decltype(std::declval<export_type>().tensor)>;
+  using value_type = std::remove_cv_t<typename tensor_type::value_type>;
+  static constexpr int rank = cute::rank_v<typename tensor_type::layout_type>;
+
+  static Kokkos::Array<int, rank> shape(const Src& src) {
+    return extents(src.to_cute().tensor, std::make_index_sequence<rank>{});
+  }
+
+ private:
+  template <std::size_t... Is>
+  static Kokkos::Array<int, rank> extents(const tensor_type& t,
+                                          std::index_sequence<Is...>) {
+    return {static_cast<int>(cute::size<Is>(t))...};
+  }
+};
+
+template <CuteSource Src>
+struct is_graph_source<Src> : std::true_type {};
+#endif
+
+template <typename Src>
+inline constexpr bool is_graph_source_v =
+    is_graph_source<std::remove_cvref_t<Src>>::value;
+
+// The factory constraints, spelled as concepts so a constrained template
+// parameter carries them. A source that is also TensorLike goes to the view
+// overloads of make_register_node and make_index_node.
+template <typename Src>
+concept GraphSource = is_graph_source_v<Src>;
+template <typename Src>
+concept GraphSourceNotView = GraphSource<Src> && !TensorLike<Src>;
+
+}  // namespace Impl
+
+/**
+ * @brief A graph input read from a source object, such as a SPECFEM++
+ * `layout::View`, rather than from a `TensorLike` view.
+ *
+ * The node keeps a copy of the source and never converts it; the backend that
+ * executes the graph reads it. Rank, extents and element type come from the
+ * source's own layout. Make one with `make_source_node`, or pass the source to
+ * `make_register_node` or `make_index_node`.
+ *
+ * Legal only as a stage operand. Stage it with `make_stage_node` before a
+ * contraction or a combine reads it.
+ *
+ * @tparam Src The source type; `Impl::is_graph_source_v<Src>` is true.
+ * @tparam ModesSeq One distinct label per top-level mode of the source.
+ */
+template <typename Src, typename ModesSeq>
+struct NodeHandle<SourceTag, Src, ModesSeq> {
+  Src src_;
+
+  using node_tag    = SourceTag;
+  using source_type = Src;
+  using modes_seq   = ModesSeq;
+  using value_type  = typename Impl::graph_source_traits<Src>::value_type;
+  using exec_space  = typename Impl::exec_space_of<Src>::type;
+  static constexpr int Rank = Impl::graph_source_traits<Src>::rank;
+
+  static_assert(static_cast<int>(ModesSeq::size()) == Rank,
+                "source node: one label per top-level mode of the source's "
+                "layout");
+  static_assert(Impl::labels_distinct_v<ModesSeq>,
+                "source node: labels must be distinct");
+
+  KOKKOS_FUNCTION const Src& source() const { return src_; }
+
+  /// @brief Top-level mode sizes of the source, in label order. Host only.
+  Kokkos::Array<int, Rank> shape() const {
+    return Impl::graph_source_traits<Src>::shape(src_);
+  }
+};
+
 // ---------------------------------------------------------------------------
 // Intermediate specialization — a staged/computed tile, parameterized by its
 // storage. Storage is a Kokkos::View (scratch / team tier) exposing value_type,
@@ -707,6 +804,42 @@ KOKKOS_FUNCTION auto make_stage_node(Operand op, TV tv = {}) {
       std::move(op), std::move(tv)};
 }
 
+/**
+ * @brief Wraps a source object, such as a SPECFEM++ `layout::View`, as a graph
+ * input.
+ *
+ * Pass the result to `make_stage_node`; a contraction or combine cannot read
+ * it directly.
+ *
+ * @tparam Modes Distinct labels, one per top-level mode of the source's
+ * layout, in mode order.
+ * @param[in] src The source, copied by value.
+ * @return A source node holding a copy of `src`. The copy borrows the storage
+ * `src` refers to, as `src` does.
+ * @pre The storage `src` refers to stays valid and accessible from the graph's
+ * execution space until execution has completed. Nothing checks this.
+ * @par Constraints
+ * Accepted sources are those with `Impl::is_graph_source_v`; in a CuTe build
+ * these are the `CuteSource` types. `static_assert` rejects a label count that
+ * differs from the source's rank and duplicate labels.
+ * @note Only the CuTe backend executes a graph with a source node.
+ * @par Example
+ * @code{.cpp}
+ * auto [g1, s] =
+ *     g0.add(make_stage_node(make_source_node<'e', 'k', 'j', 'i'>(src)));
+ * @endcode
+ * @see make_stage_node(), make_register_node(), make_index_node()
+ */
+template <int32_t... Modes, Impl::GraphSource Src>
+auto make_source_node(Src src) {
+  static_assert(static_cast<int>(sizeof...(Modes)) ==
+                    Impl::graph_source_traits<Src>::rank,
+                "source node: one label per top-level mode of the source's "
+                "layout");
+  return NodeHandle<SourceTag, Src, std::integer_sequence<int32_t, Modes...>>{
+      std::move(src)};
+}
+
 template <typename Operand, typename TV>
 KOKKOS_FUNCTION auto make_register_node(Operand op, TV tv) {
   static_assert(
@@ -720,7 +853,7 @@ KOKKOS_FUNCTION auto make_register_node(Operand op, TV tv) {
 }
 
 namespace Impl {
-template <typename Src, typename ModesSeq>
+template <typename Src, typename ModesSeq, bool = GraphSourceNotView<Src>>
 struct register_source {
   static_assert(TensorLike<Src>,
                 "register node: the source must be a view, a handle or a node");
@@ -734,13 +867,20 @@ struct register_source {
 };
 
 template <typename T, typename HandleSeq, typename ModesSeq>
-struct register_source<TensorHandle<T, HandleSeq>, ModesSeq> {
+struct register_source<TensorHandle<T, HandleSeq>, ModesSeq, false> {
   static_assert(std::is_same_v<HandleSeq, ModesSeq>,
                 "register node: a handle's labels must equal the labels "
                 "given to make_register_node");
 
   static auto make(TensorHandle<T, HandleSeq> h) {
     return make_input_node(std::move(h));
+  }
+};
+
+template <typename Src, int32_t... Modes>
+struct register_source<Src, std::integer_sequence<int32_t, Modes...>, true> {
+  static auto make(Src src) {
+    return make_source_node<Modes...>(std::move(src));
   }
 };
 }  // namespace Impl
@@ -799,6 +939,35 @@ auto make_index_node(T view, TV tv = {}) {
   static_assert(static_cast<int>(T::rank) == static_cast<int>(sizeof...(Modes)),
                 "index node: one label per view axis");
   return make_stage_node(make_input_node(make_handle<Modes...>(view)),
+                         std::move(tv));
+}
+
+/**
+ * @brief Stages a table of integer indices read from a source object, such as
+ * a SPECFEM++ `layout::View`, so gathers and scatters can share it.
+ *
+ * Behaves as the view form above, with the table read through
+ * `make_source_node`. Pass the layout of the scatter's driving MMA as `tv`
+ * when the table also feeds a scatter.
+ *
+ * @tparam Modes Distinct labels, one per top-level mode of the source.
+ * @param[in] src Integer source, copied by value; it borrows its storage.
+ * @param[in] tv Optional staging layout. Slot-fed gathers use this layout too.
+ * @return A staged source node to pass to `LevelGraph::add()`.
+ * @pre As for make_source_node().
+ * @par Constraints
+ * Static assertions reject non-integral elements and a label count that
+ * differs from the source's rank.
+ * @note Only the CuTe backend executes a graph with a source node.
+ * @see make_source_node(), make_gather_node(), make_scatter_add_node()
+ */
+template <int32_t... Modes, Impl::GraphSourceNotView Src,
+          typename TV = DefaultTV>
+auto make_index_node(Src src, TV tv = {}) {
+  static_assert(
+      std::is_integral_v<typename Impl::graph_source_traits<Src>::value_type>,
+      "index node: the source must hold integers");
+  return make_stage_node(make_source_node<Modes...>(std::move(src)),
                          std::move(tv));
 }
 
@@ -1024,6 +1193,11 @@ auto make_contraction_node_impl(NodeA a, NodeB b, HookOp hook, Mma mma) {
                 "a functional input has no address, and a contraction reads "
                 "its operands as strided memory. Wrap it in make_stage_node "
                 "first; the contraction then reads the staged tile");
+  static_assert(!Impl::has_node_tag_v<SourceTag, NodeA> &&
+                    !Impl::has_node_tag_v<SourceTag, NodeB>,
+                "a source node has no address the contraction can read. Wrap "
+                "it in make_stage_node first; the contraction then reads the "
+                "staged tile");
   static_assert(!std::is_integral_v<typename NodeA::value_type> &&
                     !std::is_integral_v<typename NodeB::value_type>,
                 "contraction node: an index slot is read only by gather and "
@@ -1229,6 +1403,10 @@ auto make_combine_node_impl(CombineFn fn, Ops... ops) {
                 "a functional input has no address, and a combine reads its "
                 "operands as strided memory. Wrap it in make_stage_node "
                 "first; the combine then reads the staged tile");
+  static_assert((!Impl::has_node_tag_v<SourceTag, Ops> && ...),
+                "a source node has no address the combine can read. Wrap it "
+                "in make_stage_node first; the combine then reads the staged "
+                "tile");
   static_assert((!std::is_integral_v<typename Ops::value_type> && ...),
                 "combine node: an index slot is read only by gather and "
                 "scatter nodes, not as a combine operand");
@@ -1542,6 +1720,10 @@ auto make_scatter_add_node(Idx idx, Dst dst, Val val) {
   static_assert(Impl::is_node_handle_v<Val> &&
                     !std::is_integral_v<typename Val::value_type>,
                 "scatter node: the value must be a value node, not an index");
+  static_assert(!Impl::has_node_tag_v<SourceTag, Val>,
+                "a source node has no address the scatter can read. Wrap it "
+                "in make_stage_node first; the scatter then reads the staged "
+                "tile");
   if constexpr (Impl::has_node_tag_v<SlotTag, Idx>) {
     static_assert(std::is_integral_v<typename Idx::value_type>,
                   "scatter node: the index must be an index node's handle or "

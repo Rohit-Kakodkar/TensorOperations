@@ -240,6 +240,12 @@ if(TENSOR_OPS_CUTLASS_DIR AND Kokkos_ENABLE_CUDA)
   set_tests_properties(CuteGlobalLayoutGuard.NonContiguousLayoutRightAborts
                        PROPERTIES PASS_REGULAR_EXPRESSION "input view is padded")
 
+  add_executable(test_cute_layout_source tests/test_cute_layout_source.cpp)
+  target_link_libraries(test_cute_layout_source PRIVATE tensor GTest::gtest)
+  target_compile_definitions(test_cute_layout_source
+                             PRIVATE TENSOR_OPS_CHECK_CUTE_LAUNCH=1)
+  gtest_discover_tests(test_cute_layout_source)
+
   add_executable(test_cute_fragment_store tests/test_cute_fragment_store.cpp)
   target_link_libraries(test_cute_fragment_store PRIVATE tensor GTest::gtest)
   gtest_discover_tests(test_cute_fragment_store)
@@ -266,6 +272,58 @@ if(TENSOR_OPS_CUTLASS_DIR AND Kokkos_ENABLE_CUDA)
   set_tests_properties(StageTVGuardNegative.Case5 PROPERTIES
                        PASS_REGULAR_EXPRESSION
                        "register node: give the thread-value layout")
+
+  # Host checks on CuTe-native graph sources. Each case builds with assertions
+  # off and on; with them on, the debug index-consistency check must not fire
+  # before the source check.
+  set(cute_source_abort_regex_8 "extent along a LabelWhole label differs")
+  set(cute_source_abort_regex_9 "valid box is not its whole extent")
+  set(cute_source_abort_regex_10 "is not a multiple of TE / S")
+  foreach(case 8 9 10)
+    foreach(flavour release assert)
+      set(target cute_source_abort_${case}_${flavour})
+      add_executable(${target} tests/negative/cute_source_abort.cpp)
+      target_link_libraries(${target} PRIVATE tensor)
+      target_compile_definitions(${target}
+                                 PRIVATE CUTE_SOURCE_ABORT_CASE=${case})
+      if(flavour STREQUAL "assert")
+        target_compile_options(${target} PRIVATE -UNDEBUG)
+      else()
+        target_compile_options(${target} PRIVATE -DNDEBUG)
+      endif()
+      add_test(NAME CuteSourceAbort.Case${case}_${flavour} COMMAND ${target})
+      set_tests_properties(CuteSourceAbort.Case${case}_${flavour} PROPERTIES
+                           PASS_REGULAR_EXPRESSION
+                           "${cute_source_abort_regex_${case}}")
+    endforeach()
+  endforeach()
+
+  # Compile-time guards on CuTe-native graph sources; case 0 is the valid
+  # control and must build.
+  foreach(case 0 1 2 3 4 5 6 7 8 9)
+    add_executable(cute_source_guard_neg_${case} EXCLUDE_FROM_ALL
+                   tests/negative/cute_source_guard_negative.cpp)
+    target_link_libraries(cute_source_guard_neg_${case} PRIVATE tensor)
+    target_compile_definitions(cute_source_guard_neg_${case}
+                               PRIVATE CUTE_SOURCE_NEG_CASE=${case})
+    add_test(NAME CuteSourceGuardNegative.Case${case}
+             COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR}
+                     --target cute_source_guard_neg_${case} --config $<CONFIG>)
+  endforeach()
+  set(cute_source_neg_regex_1 "source node: one label per top-level mode")
+  set(cute_source_neg_regex_2 "static extent along a LabelWhole label differs")
+  set(cute_source_neg_regex_3 "must divide the source's storage tile S")
+  set(cute_source_neg_regex_4 "must be a single leaf or \\(S, n\\)")
+  set(cute_source_neg_regex_5 "must be a single leaf or \\(S, n\\)")
+  set(cute_source_neg_regex_6 "a source node has no address")
+  set(cute_source_neg_regex_7 "a source node has no address")
+  set(cute_source_neg_regex_8 "DefaultTV on a source orders its modes")
+  set(cute_source_neg_regex_9 "needs the CuTe backend")
+  foreach(case 1 2 3 4 5 6 7 8 9)
+    set_tests_properties(CuteSourceGuardNegative.Case${case} PROPERTIES
+                         PASS_REGULAR_EXPRESSION
+                         "${cute_source_neg_regex_${case}}")
+  endforeach()
 
   add_executable(scatter_guard_neg_4 EXCLUDE_FROM_ALL
                  tests/negative/scatter_guard_negative.cpp)

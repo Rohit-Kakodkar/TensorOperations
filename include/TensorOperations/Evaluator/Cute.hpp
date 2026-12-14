@@ -265,6 +265,37 @@ KOKKOS_FUNCTION auto make_cute_value_evaluator(Storage tile, HookOp hook) {
 
 }  // namespace Impl
 
+namespace Impl {
+struct CuteExportTag {};
+}  // namespace Impl
+
+// A source node after LevelGraph has called its to_cute() on the host. The
+// export goes to the kernel by value, and the evaluator reads export_.tensor.
+template <typename Export, typename ModesSeq, typename ExecSpace>
+struct NodeHandle<Impl::CuteExportTag, Export, ModesSeq, ExecSpace> {
+  Export export_;
+
+  using node_tag    = Impl::CuteExportTag;
+  using export_type = Export;
+  using tensor_type =
+      std::remove_cvref_t<decltype(std::declval<const Export&>().tensor)>;
+  using modes_seq  = ModesSeq;
+  using value_type = std::remove_cv_t<typename tensor_type::value_type>;
+  using exec_space = ExecSpace;
+  static constexpr int Rank = cute::rank_v<typename tensor_type::layout_type>;
+
+  KOKKOS_FUNCTION Kokkos::Array<int, Rank> shape() const {
+    return extents(std::make_index_sequence<Rank>{});
+  }
+
+ private:
+  template <std::size_t... Is>
+  KOKKOS_FUNCTION Kokkos::Array<int, Rank> extents(
+      std::index_sequence<Is...>) const {
+    return {static_cast<int>(cute::size<Is>(export_.tensor))...};
+  }
+};
+
 struct FragmentTag {};
 
 template <typename Frag, typename Coords, typename TileShape, typename IntRank,
@@ -433,6 +464,38 @@ class Evaluator<
                                tensor_;
   Tiler                        tiler_;
   [[no_unique_address]] HookOp hook_;
+};
+
+template <typename ES, typename Export, typename ModesSeq, typename NodeES,
+          typename Tiler>
+class Evaluator<CutePolicyTag<ES>,
+                NodeHandle<Impl::CuteExportTag, Export, ModesSeq, NodeES>,
+                Tiler> {
+ public:
+  using node_type   = NodeHandle<Impl::CuteExportTag, Export, ModesSeq, NodeES>;
+  using policy_tag  = CutePolicyTag<ES>;
+  using tiling_type = Tiler;
+  using exec_space  = ES;
+  static constexpr int Rank = node_type::Rank;
+
+  static_assert(std::is_same_v<NodeES, ES>,
+                "CuTe source: the source's execution space must be the "
+                "policy's");
+  static_assert(cute::rank_v<Tiler> == Rank,
+                "CuTe source: tiler rank must equal the source's rank");
+
+  KOKKOS_FUNCTION Evaluator(node_type n, Tiler t)
+      : tensor_(n.export_.tensor), tiler_(t) {}
+
+  template <typename Coord>
+  KOKKOS_FUNCTION auto operator()(const Coord& coord) const {
+    return Impl::make_cute_value_evaluator<ES>(
+        cute::local_tile(tensor_, tiler_, coord), NoHook{});
+  }
+
+ private:
+  typename node_type::tensor_type tensor_;
+  Tiler                           tiler_;
 };
 
 template <typename ThrLayout>

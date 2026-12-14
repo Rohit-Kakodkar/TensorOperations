@@ -107,3 +107,31 @@ Worked example: {doc}`../howto/contract-with-a-level-graph`. Team path only.
 | A `LabelTile` extent that is not a multiple of its tile, on the Team path | `Kokkos::abort` | Yes |
 | A `LabelWhole` axis shorter than its tile | `assert` when a tile is staged or stored | No: removed by `NDEBUG` |
 | Output view axis order and extents matching the declared labels | None | Not checked: wrong values |
+
+## Graph sources on the CuTe backend
+
+A source's `to_cute()` runs on the host once per `execute`, and once in `add`.
+The tensor it returns borrows the source's storage. Keep that storage alive and
+accessible from the graph's execution space until the kernel completes; nothing
+checks this.
+
+The source's mode on a `LabelTile` label has a storage tile `S`. A single leaf
+has `S = 1`. A mode `(S, n)`, with `S` static and `n` a single leaf, holds `n`
+storage tiles of `S` elements each. With `TE` the label's tile, `TE` must
+divide `S` or be a multiple of it. When `TE > S`, `n` must be a multiple of
+`TE / S`.
+
+| Check | Mechanism | Present in release builds |
+| --- | --- | --- |
+| Label count differs from the source's rank, or labels repeat | `static_assert` in the factory | Compile time only |
+| Source used directly as a contraction, combine or scatter operand | `static_assert` in the factory | Compile time only |
+| Source graph executed on the Team backend | `static_assert` in `execute` | Compile time only |
+| A `LabelTile` mode that is neither a single leaf nor `(S, n)` with static `S` | `static_assert` in `execute` | Compile time only |
+| `TE` neither divides `S` nor is a multiple of it; static `n` not a multiple of `TE / S` | `static_assert` in `execute` | Compile time only |
+| Static extent along a `LabelWhole` label differs from its tile | `static_assert` in `execute` | Compile time only |
+| `DefaultTV` with a runtime first-leaf stride | `static_assert` in `execute` | Compile time only |
+| Some mode with `begin == end` (an empty source) | `execute` returns 0 and launches nothing | Yes |
+| Runtime extent along a `LabelWhole` label differs from its tile | `Kokkos::abort` | Yes |
+| A valid box other than `[0, extent)` in some mode | `Kokkos::abort`; partial boxes are not supported yet | Yes |
+| Runtime `n` not a multiple of `TE / S` | `Kokkos::abort` | Yes |
+| Storage alignment and memory space | None | Not checked |
