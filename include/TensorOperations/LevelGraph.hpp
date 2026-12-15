@@ -233,27 +233,60 @@ struct LevelGraph {
   template <std::size_t... Roots, typename ES, typename... ViewTs>
   int launch(const TeamPolicyTag<ES>&, int team_size,
              const ViewTs&... views) const {
-    check_launch<ES, sizeof...(Roots), sizeof...(ViewTs)>();
-    return Impl::lg_execute<ValueType, ExecSpace, LabelTilesT, LevelsT>(
-        levels, scratch_bytes<std::index_sequence<Roots...>>(), team_size,
-        std::index_sequence<Roots...>{}, views...);
+    static_assert(!Impl::lg_has_source_v<LevelsT>,
+                  "level graph: a source node (from make_source_node, or "
+                  "make_register_node / make_index_node given a source) needs "
+                  "the CuTe backend; execute with CutePolicyTag");
+    if constexpr (Impl::lg_has_source_v<LevelsT>) {
+      return 0;
+    } else {
+      check_launch<ES, sizeof...(Roots), sizeof...(ViewTs)>();
+      return Impl::lg_execute<ValueType, ExecSpace, LabelTilesT, LevelsT>(
+          levels, scratch_bytes<std::index_sequence<Roots...>>(), team_size,
+          std::index_sequence<Roots...>{}, views...);
+    }
   }
 
 #if defined(TENSOR_OPS_ENABLE_CUTE)
   template <std::size_t... Roots, typename ES, typename... ViewTs>
-  int launch(const CutePolicyTag<ES>&, int team_size,
+  int launch(const CutePolicyTag<ES>& tag, int team_size,
              const ViewTs&... views) const {
-    check_launch<ES, sizeof...(Roots), sizeof...(ViewTs)>();
     if (team_size > 0)
       Kokkos::abort(
           "LevelGraph::execute: with the CuTe backend the block size comes "
           "from the graph's contraction MMAs; team_size must be unset");
-    return Impl::lg_execute_cute<ValueType, ExecSpace, LabelTilesT, LevelsT>(
-        levels, std::index_sequence<Roots...>{}, views...);
+    if constexpr (Impl::lg_has_source_v<LevelsT>) {
+      // The resolved graph runs check_launch, so its index-consistency assert
+      // comes after the source checks have named any bad extent.
+      return launch_resolved<Roots...>(
+          tag, Impl::lg_cute_resolve_sources(levels), views...);
+    } else {
+      check_launch<ES, sizeof...(Roots), sizeof...(ViewTs)>();
+      return Impl::lg_execute_cute<ValueType, ExecSpace, LabelTilesT, LevelsT>(
+          levels, std::index_sequence<Roots...>{}, views...);
+    }
   }
 #endif
 
  private:
+#if defined(TENSOR_OPS_ENABLE_CUTE)
+  template <std::size_t... Roots, typename ES, typename Resolved,
+            typename... ViewTs>
+  int launch_resolved(const CutePolicyTag<ES>& tag, const Resolved& resolved,
+                      const ViewTs&... views) const {
+    // A failed check has already reported itself with a static_assert that
+    // names its values; stopping here keeps CuTe's own errors out of the log.
+    if constexpr (!Impl::lg_cute_source_types_ok_v<LabelTilesT, Resolved>) {
+      return 0;
+    } else {
+      if (Impl::lg_cute_any_empty_source(resolved)) return 0;
+      Impl::lg_cute_check_sources<LabelTilesT>(resolved);
+      return LevelGraph<ValueType, ExecSpace, LabelTilesT, Resolved>{resolved}
+          .template launch<Roots...>(tag, 0, views...);
+    }
+  }
+#endif
+
   template <typename ES, std::size_t NumRoots, std::size_t NumViews>
   void check_launch() const {
     static_assert(NumRoots == NumViews,

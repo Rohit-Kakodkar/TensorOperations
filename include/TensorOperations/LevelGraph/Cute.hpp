@@ -52,6 +52,85 @@ struct lg_cute_stage_order<Operand, R, FunctionalTag> {
   using type = order_contiguity_t<R, typename Operand::order_tag>;
 };
 
+template <typename T, bool = cute::is_tuple<T>::value>
+struct cute_first_leaf {
+  using type = T;
+};
+template <typename T>
+struct cute_first_leaf<T, true> {
+  using type = typename cute_first_leaf<
+      std::remove_cvref_t<decltype(cute::get<0>(std::declval<T>()))>>::type;
+};
+
+template <typename Layout, int Mode>
+using cute_mode_shape_t = std::remove_cvref_t<decltype(cute::get<Mode>(
+    std::declval<const Layout&>().shape()))>;
+template <typename Layout, int Mode>
+using cute_mode_stride_t = std::remove_cvref_t<decltype(cute::get<Mode>(
+    std::declval<const Layout&>().stride()))>;
+template <typename Layout, int Mode>
+using cute_first_stride_t =
+    typename cute_first_leaf<cute_mode_stride_t<Layout, Mode>>::type;
+
+template <int Mode, bool Static>
+struct lg_cute_source_default_tv_stride {
+  static_assert(Static,
+                "level graph (CuTe): DefaultTV on a source orders its modes by "
+                "the stride of each mode's first leaf, and this mode's is a "
+                "runtime value; give make_stage_node, make_register_node or "
+                "make_index_node an explicit thread-value layout");
+  static constexpr bool ok = Static;
+};
+
+template <typename Leaf>
+constexpr long long lg_cute_static_stride() {
+  if constexpr (cute::is_static<Leaf>::value)
+    return static_cast<long long>(Leaf::value);
+  else
+    return 0;
+}
+
+// DefaultTV on a source sorts its modes by the stride of their first leaf, so
+// the thread layout walks the tile in the source's memory order.
+template <typename Layout, std::size_t... Ms>
+constexpr auto lg_cute_source_order(std::index_sequence<Ms...>) {
+  constexpr std::size_t R = sizeof...(Ms);
+  // Reading `ok` instantiates each mode's check; a runtime stride reports
+  // itself there, naming the mode.
+  [[maybe_unused]] constexpr bool all_static =
+      (lg_cute_source_default_tv_stride<
+           static_cast<int>(Ms),
+           cute::is_static<
+               cute_first_stride_t<Layout, static_cast<int>(Ms)>>::value>::ok &&
+       ...);
+  const long long    stride[] = {lg_cute_static_stride<
+      cute_first_stride_t<Layout, static_cast<int>(Ms)>>()...};
+  std::array<int, R> order{};
+  for (std::size_t d = 0; d < R; ++d) order[d] = static_cast<int>(d);
+  for (std::size_t a = 1; a < R; ++a)
+    for (std::size_t b = a; b > 0 && stride[order[b]] < stride[order[b - 1]];
+         --b)
+      std::swap(order[b], order[b - 1]);
+  return order;
+}
+
+template <typename Tensor>
+using lg_cute_source_order_t =
+    array_to_seq_t<lg_cute_source_order<typename Tensor::layout_type>(
+        std::make_index_sequence<static_cast<std::size_t>(
+            cute::rank_v<typename Tensor::layout_type>)>{})>;
+
+template <typename Operand, int R>
+struct lg_cute_stage_order<Operand, R, SourceTag> {
+  using type = lg_cute_source_order_t<
+      typename graph_source_traits<typename Operand::source_type>::tensor_type>;
+};
+
+template <typename Operand, int R>
+struct lg_cute_stage_order<Operand, R, CuteExportTag> {
+  using type = lg_cute_source_order_t<typename Operand::tensor_type>;
+};
+
 template <typename TV, std::size_t N>
 constexpr bool lg_cute_tv_covers_tile() {
   if constexpr (!cute::is_static<TV>::value || cute::rank_v<TV> != 2)
@@ -1219,6 +1298,288 @@ void lg_cute_launch(const LevelsT&                   levels,
       levels, grid_shape, varr);
   if (cudaGetLastError() != cudaSuccess)
     Kokkos::abort("level graph (CuTe): kernel launch failed");
+}
+
+// Graph sources become CuTe exports here, on the host, with one to_cute() per
+// source per launch. Only operand types change, so slot, tile and liveness
+// traits answer the same for the resolved levels.
+template <typename Member, bool = lg_staged_source<Member>()>
+struct lg_cute_resolve_member {
+  using type = Member;
+  static const Member& get(const Member& m) { return m; }
+};
+template <typename Member>
+struct lg_cute_resolve_member<Member, true> {
+  using Source = typename Member::operand_type;
+  using Export =
+      NodeHandle<CuteExportTag, cute_export_t<typename Source::source_type>,
+                 typename Source::modes_seq, typename Source::exec_space>;
+  using type =
+      NodeHandle<StagedTag, Export, typename Member::modes_seq,
+                 typename Member::tile_type, typename Member::tv_param>;
+  static type get(const Member& m) {
+    return type{Export{m.operand_.source().to_cute()}, m.tv_};
+  }
+};
+
+template <typename LevelT, std::size_t... Ms>
+auto lg_cute_resolve_level(const LevelT& lv, std::index_sequence<Ms...>) {
+  return DeviceTuple<
+      typename lg_cute_resolve_member<tuple_element_t<Ms, LevelT>>::type...>{
+      lg_cute_resolve_member<tuple_element_t<Ms, LevelT>>::get(
+          lv.template get<Ms>())...};
+}
+
+template <typename LevelsT, std::size_t... Ls>
+auto lg_cute_resolve_sources(const LevelsT& levels,
+                             std::index_sequence<Ls...>) {
+  return DeviceTuple<decltype(lg_cute_resolve_level(
+      levels.template get<Ls>(), std::make_index_sequence<tuple_size_v<
+                                     tuple_element_t<Ls, LevelsT>>>{}))...>{
+      lg_cute_resolve_level(
+          levels.template get<Ls>(),
+          std::make_index_sequence<
+              tuple_size_v<tuple_element_t<Ls, LevelsT>>>{})...};
+}
+
+template <typename LevelsT>
+auto lg_cute_resolve_sources(const LevelsT& levels) {
+  return lg_cute_resolve_sources(
+      levels, std::make_index_sequence<tuple_size_v<LevelsT>>{});
+}
+
+template <typename Member>
+constexpr bool lg_staged_export() {
+  if constexpr (has_node_tag_v<StagedTag, Member>)
+    return has_node_tag_v<CuteExportTag, typename Member::operand_type>;
+  else
+    return false;
+}
+
+// Calls f(member) on every staged member that reads an export.
+template <typename LevelsT, typename F, std::size_t... Ls>
+void lg_cute_for_each_export(const LevelsT& levels, F&& f,
+                             std::index_sequence<Ls...>) {
+  (
+      [&]<std::size_t... Ms>(const auto& lv, std::index_sequence<Ms...>) {
+        (
+            [&] {
+              using Member =
+                  std::remove_cvref_t<decltype(lv.template get<Ms>())>;
+              if constexpr (lg_staged_export<Member>())
+                f(lv.template get<Ms>());
+            }(),
+            ...);
+      }(levels.template get<Ls>(),
+        std::make_index_sequence<tuple_size_v<tuple_element_t<Ls, LevelsT>>>{}),
+      ...);
+}
+
+template <typename LevelsT, typename F>
+void lg_cute_for_each_export(const LevelsT& levels, F&& f) {
+  lg_cute_for_each_export(levels, f,
+                          std::make_index_sequence<tuple_size_v<LevelsT>>{});
+}
+
+template <typename Export, std::size_t... Ds>
+bool lg_cute_export_empty(const Export& x, std::index_sequence<Ds...>) {
+  return ((static_cast<int>(cute::get<Ds>(x.begin)) ==
+           static_cast<int>(cute::get<Ds>(x.end))) ||
+          ...);
+}
+
+// An export with begin == end in some mode is empty. Its tensor must not be
+// dereferenced, so the whole launch is skipped.
+template <typename LevelsT>
+bool lg_cute_any_empty_source(const LevelsT& levels) {
+  bool empty = false;
+  lg_cute_for_each_export(levels, [&](const auto& m) {
+    using Op = typename std::remove_cvref_t<decltype(m)>::operand_type;
+    empty    = empty ||
+               lg_cute_export_empty(
+                   m.operand_.export_,
+                   std::make_index_sequence<static_cast<std::size_t>(Op::Rank)>{});
+  });
+  return empty;
+}
+
+template <int32_t Label, int TE, int S>
+struct lg_cute_source_storage_tile {
+  static_assert(TE % S == 0 || S % TE == 0,
+                "level graph (CuTe): a LabelTile tile TE must divide the "
+                "source's storage tile S or be a multiple of it; Label, TE "
+                "and S are the arguments of lg_cute_source_storage_tile");
+  static constexpr bool ok = TE % S == 0 || S % TE == 0;
+};
+
+template <int32_t Label, int TE, int S, long long N>
+struct lg_cute_source_storage_tiles {
+  static_assert(TE <= S || N % (TE / S) == 0,
+                "level graph (CuTe): a LabelTile tile spans TE / S storage "
+                "tiles, and the source's static storage-tile count N is not a "
+                "multiple of it; Label, TE, S and N are the arguments of "
+                "lg_cute_source_storage_tiles");
+  static constexpr bool ok = TE <= S || N % (TE / S) == 0;
+};
+
+template <int32_t Label, bool Ok>
+struct lg_cute_source_tiled_shape {
+  static_assert(Ok,
+                "level graph (CuTe): a source's mode on a LabelTile label "
+                "must be a single leaf or (S, n) with a static storage tile S "
+                "and a single leaf n");
+  static constexpr bool ok = Ok;
+};
+
+template <int32_t Label, int Tile, long long Extent>
+struct lg_cute_source_whole_extent {
+  static_assert(Extent == Tile,
+                "level graph (CuTe): a source's static extent along a "
+                "LabelWhole label differs from its tile; Label, Tile and "
+                "Extent are the arguments of lg_cute_source_whole_extent");
+  static constexpr bool ok = Extent == Tile;
+};
+
+// A tiled source mode the backend can cut: (S, n) with S static, n a leaf.
+template <typename ModeShape>
+constexpr bool lg_cute_two_level() {
+  if constexpr (!cute::is_tuple<ModeShape>::value)
+    return false;
+  else if constexpr (cute::rank_v<ModeShape> != 2)
+    return false;
+  else
+    return !cute::is_tuple<
+               cute_mode_shape_t<cute::Layout<ModeShape>, 0>>::value &&
+           cute::is_static<
+               cute_mode_shape_t<cute::Layout<ModeShape>, 0>>::value &&
+           !cute::is_tuple<
+               cute_mode_shape_t<cute::Layout<ModeShape>, 1>>::value;
+}
+
+template <typename LT, int32_t Label, typename ModeShape>
+constexpr bool lg_cute_source_mode_ok() {
+  if constexpr (!label_gridded_of<LT>(Label)) {
+    if constexpr (cute::is_static<ModeShape>::value)
+      return lg_cute_source_whole_extent<
+          Label, label_tile_of<LT>(Label),
+          static_cast<long long>(
+              decltype(cute::size(std::declval<ModeShape>()))::value)>::ok;
+    else
+      return true;
+  } else if constexpr (!cute::is_tuple<ModeShape>::value) {
+    return true;
+  } else {
+    if constexpr (!lg_cute_source_tiled_shape<
+                      Label, lg_cute_two_level<ModeShape>()>::ok)
+      return false;
+    else {
+      using Leaves     = cute::Layout<ModeShape>;
+      constexpr int TE = label_tile_of<LT>(Label);
+      constexpr int S  = cute_mode_shape_t<Leaves, 0>::value;
+      using NLeaf      = cute_mode_shape_t<Leaves, 1>;
+      if constexpr (!lg_cute_source_storage_tile<Label, TE, S>::ok)
+        return false;
+      else if constexpr (cute::is_static<NLeaf>::value)
+        return lg_cute_source_storage_tiles<
+            Label, TE, S, static_cast<long long>(NLeaf::value)>::ok;
+      else
+        return true;
+    }
+  }
+}
+
+template <typename LT, typename Node, std::size_t... Ds>
+constexpr bool lg_cute_source_modes_ok(std::index_sequence<Ds...>) {
+  using Layout         = typename Node::operand_type::tensor_type::layout_type;
+  constexpr auto modes = seq_to_array(typename Node::modes_seq{});
+  return (
+      lg_cute_source_mode_ok<LT, modes[Ds], cute_mode_shape_t<Layout, Ds>>() &&
+      ...);
+}
+
+template <typename LT, typename Member>
+constexpr bool lg_cute_source_member_ok() {
+  if constexpr (lg_staged_export<Member>())
+    return lg_cute_source_modes_ok<LT, Member>(
+        std::make_index_sequence<static_cast<std::size_t>(Member::Rank)>{});
+  else
+    return true;
+}
+
+// The source checks that need only types: shapes of tiled modes, storage tile
+// against TE, static LabelWhole extents. Each failing static_assert names its
+// values through the class template it sits in.
+template <typename LT, typename LevelT, std::size_t... Ms>
+constexpr bool lg_cute_source_level_ok(std::index_sequence<Ms...>) {
+  return (lg_cute_source_member_ok<LT, tuple_element_t<Ms, LevelT>>() && ...);
+}
+
+template <typename LT, typename LevelsT, std::size_t... Ls>
+constexpr bool lg_cute_source_types_ok(std::index_sequence<Ls...>) {
+  return (lg_cute_source_level_ok<LT, tuple_element_t<Ls, LevelsT>>(
+              std::make_index_sequence<
+                  tuple_size_v<tuple_element_t<Ls, LevelsT>>>{}) &&
+          ...);
+}
+
+template <typename LT, typename LevelsT>
+inline constexpr bool lg_cute_source_types_ok_v =
+    lg_cute_source_types_ok<LT, LevelsT>(
+        std::make_index_sequence<tuple_size_v<LevelsT>>{});
+
+template <typename LT, typename Member, std::size_t... Ds>
+void lg_cute_check_source(const Member& m, std::index_sequence<Ds...>) {
+  constexpr auto modes = seq_to_array(typename Member::modes_seq{});
+  const auto&    x     = m.operand_.export_;
+  const auto     shape = x.tensor.shape();
+  bool           whole = true, full = true, tiles = true;
+  (
+      [&] {
+        constexpr int32_t label  = modes[Ds];
+        const int         extent = static_cast<int>(cute::size<Ds>(x.tensor));
+        if (!label_gridded_of<LT>(label) && extent != label_tile_of<LT>(label))
+          whole = false;
+        if (static_cast<int>(cute::get<Ds>(x.begin)) != 0 ||
+            static_cast<int>(cute::get<Ds>(x.end)) != extent)
+          full = false;
+        using ModeShape = std::remove_cvref_t<decltype(cute::get<Ds>(shape))>;
+        if constexpr (label_gridded_of<LT>(label) &&
+                      lg_cute_two_level<ModeShape>()) {
+          constexpr int TE = label_tile_of<LT>(label);
+          constexpr int S =
+              cute_mode_shape_t<cute::Layout<ModeShape>, 0>::value;
+          if constexpr (TE > S) {
+            const auto n =
+                static_cast<long long>(cute::get<1>(cute::get<Ds>(shape)));
+            if (n % (TE / S) != 0) tiles = false;
+          }
+        }
+      }(),
+      ...);
+  if (!whole)
+    Kokkos::abort(
+        "level graph (CuTe): a source's extent along a LabelWhole label "
+        "differs from its tile");
+  if (!full)
+    Kokkos::abort(
+        "level graph (CuTe): a source's valid box is not its whole extent in "
+        "every mode; partial boxes need masking, which TensorOperations#103 "
+        "adds");
+  if (!tiles)
+    Kokkos::abort(
+        "level graph (CuTe): a LabelTile tile TE spans several storage tiles "
+        "S of a source, and the source's storage-tile count is not a multiple "
+        "of TE / S");
+}
+
+// Host checks on exports, after to_cute() and before the launch's own checks.
+template <typename LT, typename LevelsT>
+void lg_cute_check_sources(const LevelsT& levels) {
+  lg_cute_for_each_export(levels, [](const auto& m) {
+    using Member = std::remove_cvref_t<decltype(m)>;
+    lg_cute_check_source<LT>(
+        m, std::make_index_sequence<static_cast<std::size_t>(Member::Rank)>{});
+  });
 }
 
 template <typename V, typename ES, typename LT, typename LevelsT,

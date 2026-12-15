@@ -10,3 +10,7 @@
 The library is built and run on all four backends by its maintainer, but the
 last column records only what the documentation's own examples were checked
 against. A pass on one backend does not establish another.
+
+Graph sources from `make_source_node`, and register or index nodes given a
+source, run only on CUDA + CuTe. Executing such a graph with `TeamPolicyTag`
+fails to compile.

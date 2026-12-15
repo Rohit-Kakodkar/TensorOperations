@@ -4,6 +4,10 @@
 #include <type_traits>
 #include <utility>
 
+#if defined(TENSOR_OPS_ENABLE_CUTE)
+#include <cute/tensor.hpp>
+#endif
+
 namespace TensorOperations {
 
 namespace Impl {
@@ -173,5 +177,60 @@ struct CombineLikeImpl {
 // convertibility separately.
 template <typename Fn, int Rank, int N, typename V>
 concept CombineLike = Impl::CombineLikeImpl<Fn, Rank, N, V>::value;
+
+#if defined(TENSOR_OPS_ENABLE_CUTE)
+namespace Impl {
+
+template <typename S>
+using cute_export_t =
+    std::remove_cvref_t<decltype(std::declval<const S&>().to_cute())>;
+
+template <typename E, typename = void>
+struct is_cute_export : std::false_type {};
+template <typename E>
+struct is_cute_export<E, std::void_t<decltype(std::declval<const E&>().tensor),
+                                     decltype(std::declval<const E&>().begin),
+                                     decltype(std::declval<const E&>().end)>> {
+ private:
+  using tensor_t = std::remove_cvref_t<decltype(std::declval<E>().tensor)>;
+  using begin_t  = std::remove_cvref_t<decltype(std::declval<E>().begin)>;
+  using end_t    = std::remove_cvref_t<decltype(std::declval<E>().end)>;
+
+  static constexpr bool check() {
+    if constexpr (!cute::is_tensor<tensor_t>::value)
+      return false;
+    else {
+      constexpr int r = cute::rank_v<typename tensor_t::layout_type>;
+      return r >= 1 && cute::is_tuple<begin_t>::value &&
+             cute::is_tuple<end_t>::value &&
+             cute::tuple_size<begin_t>::value == r &&
+             cute::tuple_size<end_t>::value == r;
+    }
+  }
+
+ public:
+  static constexpr bool value = check();
+};
+
+}  // namespace Impl
+
+/**
+ * @brief A graph source whose `to_cute()` hands the CuTe backend a tensor and
+ * the valid box inside it.
+ *
+ * `s.to_cute()` returns an object with members `tensor`, a `cute::Tensor` of
+ * rank 1 or more, and `begin` and `end`, `cute::tuple`s with one entry per
+ * top-level mode of `tensor`. SPECFEM++'s `layout::View::to_cute()` returns
+ * such an object. Satisfying the concept lets `make_source_node`,
+ * `make_register_node` and `make_index_node` take the object directly.
+ *
+ * Only builds with `TENSOR_OPS_ENABLE_CUTE` define this concept. Include the
+ * header that declares the source's `to_cute()` before using it here.
+ * Probing a type whose `to_cute()` cannot be instantiated is a hard error.
+ */
+template <typename S>
+concept CuteSource = requires(const S& s) { s.to_cute(); } &&
+                     Impl::is_cute_export<Impl::cute_export_t<S>>::value;
+#endif
 
 }  // namespace TensorOperations

@@ -59,6 +59,33 @@ template <typename LevelsT, std::size_t GS, typename V>
 using lg_slot_elem_t =
     lg_member_elem_t<typename lg_slot_member_node<LevelsT, GS>::type, V>;
 
+// Does a staged member read a source node? Only the CuTe backend executes such
+// a member.
+template <typename Member>
+constexpr bool lg_staged_source() {
+  if constexpr (has_node_tag_v<StagedTag, Member>)
+    return has_node_tag_v<SourceTag, typename Member::operand_type>;
+  else
+    return false;
+}
+
+template <typename LevelT, std::size_t... Ms>
+constexpr bool lg_level_has_source(std::index_sequence<Ms...>) {
+  return (lg_staged_source<tuple_element_t<Ms, LevelT>>() || ...);
+}
+
+template <typename LevelsT, std::size_t... Ls>
+constexpr bool lg_has_source(std::index_sequence<Ls...>) {
+  return (lg_level_has_source<tuple_element_t<Ls, LevelsT>>(
+              std::make_index_sequence<
+                  tuple_size_v<tuple_element_t<Ls, LevelsT>>>{}) ||
+          ...);
+}
+
+template <typename LevelsT>
+inline constexpr bool lg_has_source_v =
+    lg_has_source<LevelsT>(std::make_index_sequence<tuple_size_v<LevelsT>>{});
+
 // A staged member with its tile resolved from the graph's label map; every
 // other member kind passes through untouched.
 //
@@ -269,7 +296,14 @@ struct lg_member_decl_tile<Member, ContractionTag> {
 
 template <typename Member, typename Tag = typename Member::node_tag>
 struct lg_member_decl_shape {
-  static auto get(const Member& m) { return m.shape(); }
+  static auto get(const Member& m) {
+    // A source's shape() is host-only, and a stage's shape() is
+    // host-and-device, so a staged source is read through its operand.
+    if constexpr (lg_staged_source<Member>())
+      return m.operand_.shape();
+    else
+      return m.shape();
+  }
 };
 template <typename Member>
 struct lg_member_decl_shape<Member, ContractionTag> {
